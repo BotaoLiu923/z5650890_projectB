@@ -17,5 +17,3 @@ The closing test results after the first adjustment were weak because the closin
 After the revised adjustment, the closing price test yielded a correct return rate of 0.25, while using the original closing prices would result in 0.50. The return rate of cryptocurrencies on Monday was 0.10, but after aligning the prices, it would be 0.331. I also checked if all six un-mapped titles appeared after December 29, 2023. Subsequently, all 11 tests passed.
 
 ---
-
-
