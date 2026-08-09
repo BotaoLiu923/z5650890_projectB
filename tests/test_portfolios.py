@@ -30,6 +30,15 @@ def asymmetric_returns(n: int = 180) -> pd.DataFrame:
     )
 
 
+def many_asset_returns(n_assets: int, n_obs: int = 50) -> pd.DataFrame:
+    i = np.arange(n_obs, dtype=float)
+    data = {
+        f"A{j:02d}": 0.0001 * (j + 1) + 0.001 * np.sin(i / (j + 2.0))
+        for j in range(n_assets)
+    }
+    return pd.DataFrame(data, index=pd.date_range("2021-01-01", periods=n_obs, freq="D"))
+
+
 class PortfolioTests(unittest.TestCase):
     def test_all_methods_produce_finite_long_only_sum_to_one_weights(self):
         sample = asymmetric_returns()
@@ -128,6 +137,271 @@ class PortfolioTests(unittest.TestCase):
         self.assertTrue(np.allclose(result["actual_weights"].loc[first_live], [1.0, 0.0]))
         self.assertAlmostEqual(result["daily_returns"].loc[first_live], 0.10)
 
+
+    def test_default_backtest_matches_explicit_zero_cost_unconstrained_baseline(self):
+        returns = asymmetric_returns(120)
+        baseline = portfolios.oos_backtest(
+            returns,
+            method="minimum_variance",
+            estimation_window=40,
+            periods_per_year=252,
+        )
+        explicit = portfolios.oos_backtest(
+            returns,
+            method="minimum_variance",
+            estimation_window=40,
+            periods_per_year=252,
+            max_weight=None,
+            crypto_tickers=None,
+            max_crypto_weight=None,
+            transaction_cost_bps=0.0,
+        )
+
+        pd.testing.assert_series_equal(baseline["daily_returns"], explicit["daily_returns"])
+        pd.testing.assert_frame_equal(baseline["target_weights"], explicit["target_weights"])
+        pd.testing.assert_frame_equal(baseline["actual_weights"], explicit["actual_weights"])
+        pd.testing.assert_series_equal(baseline["turnover"], explicit["turnover"])
+        self.assertEqual(baseline["metrics"], explicit["metrics"])
+
+    def test_single_asset_cap_is_respected_by_optimiser_and_backtest(self):
+        sample = asymmetric_returns(140)
+        opt = portfolios.optimise_weights(sample, method="maximum_sharpe", max_weight=0.40)
+        self.assertLessEqual(opt.weights.max(), 0.40 + 1e-8)
+        self.assertEqual(opt.diagnostics["max_weight"], 0.40)
+
+        result = portfolios.oos_backtest(sample, method="maximum_sharpe", estimation_window=40, max_weight=0.40)
+        self.assertLessEqual(result["target_weights"].max().max(), 0.40 + 1e-8)
+        self.assertTrue((result["diagnostics"]["configured_max_weight"] == 0.40).all())
+
+    def test_combined_crypto_sleeve_cap_is_respected(self):
+        sample = asymmetric_returns(140).rename(columns={"volatile": "BTC", "weak": "ETH"})
+        result = portfolios.oos_backtest(
+            sample,
+            method="maximum_sharpe",
+            estimation_window=40,
+            crypto_tickers=["BTC", "ETH"],
+            max_crypto_weight=0.30,
+        )
+        crypto_weight = result["target_weights"][["BTC", "ETH"]].sum(axis=1)
+        self.assertLessEqual(crypto_weight.max(), 0.30 + 1e-8)
+        self.assertTrue((result["diagnostics"]["crypto_sleeve_weight"] <= 0.30 + 1e-8).all())
+        self.assertTrue(result["settings"]["crypto_cap_applied"])
+
+    def test_crypto_sleeve_cap_is_not_applied_to_crypto_only_fund(self):
+        sample = asymmetric_returns(80)[["steady", "volatile"]].rename(columns={"steady": "BTC", "volatile": "ETH"})
+        result = portfolios.optimise_weights(
+            sample,
+            method="equal_weight",
+            crypto_tickers=["BTC", "ETH"],
+            max_crypto_weight=0.25,
+        )
+        self.assertFalse(result.diagnostics["crypto_cap_applied"])
+        self.assertAlmostEqual(result.diagnostics["crypto_sleeve_weight"], 1.0)
+
+    def test_infeasible_constraints_raise_clear_errors(self):
+        sample = asymmetric_returns(80)
+        with self.assertRaisesRegex(ValueError, "max_weight=.*infeasible"):
+            portfolios.optimise_weights(sample, method="minimum_variance", max_weight=0.20)
+        with self.assertRaisesRegex(ValueError, "available constrained capacity"):
+            portfolios.optimise_weights(
+                sample,
+                method="minimum_variance",
+                max_weight=0.40,
+                crypto_tickers=["volatile", "weak"],
+                max_crypto_weight=0.10,
+            )
+        with self.assertRaisesRegex(ValueError, "assets not in returns"):
+            portfolios.optimise_weights(sample, crypto_tickers=["BTC"], max_crypto_weight=0.20)
+        with self.assertRaisesRegex(ValueError, "crypto_tickers must be provided"):
+            portfolios.optimise_weights(sample, max_crypto_weight=0.20)
+
+    def test_fallback_weights_remain_feasible_under_constraints(self):
+        fake = SimpleNamespace(
+            success=False,
+            status=9,
+            message="iteration limit reached",
+            fun=123.0,
+            x=np.array([np.nan, np.nan, np.nan, np.nan]),
+        )
+        sample = asymmetric_returns(80).rename(columns={"volatile": "BTC", "weak": "ETH"})
+        with mock.patch.object(portfolios, "minimize", return_value=fake):
+            result = portfolios.optimise_weights(
+                sample,
+                method="minimum_variance",
+                max_weight=0.40,
+                crypto_tickers=["BTC", "ETH"],
+                max_crypto_weight=0.30,
+            )
+        self.assertTrue(result.diagnostics["fallback_used"])
+        self.assertLessEqual(result.weights.max(), 0.40 + 1e-8)
+        self.assertLessEqual(result.weights[["BTC", "ETH"]].sum(), 0.30 + 1e-8)
+        self.assertAlmostEqual(result.weights.sum(), 1.0)
+
+    def test_zero_transaction_cost_gives_gross_equals_net(self):
+        result = portfolios.oos_backtest(asymmetric_returns(90), method="equal_weight", estimation_window=20)
+        pd.testing.assert_series_equal(
+            result["daily_returns"],
+            result["gross_daily_returns"].rename("portfolio_return"),
+        )
+        self.assertTrue((result["transaction_costs"] == 0.0).all())
+
+    def test_transaction_cost_is_charged_on_rebalance_date_only(self):
+        result = portfolios.oos_backtest(
+            asymmetric_returns(70),
+            method="equal_weight",
+            estimation_window=20,
+            transaction_cost_bps=25.0,
+        )
+        positive_cost_dates = result["transaction_costs"][result["transaction_costs"] > 0].index
+        pd.testing.assert_index_equal(positive_cost_dates, result["turnover"].index)
+        self.assertTrue((result["transaction_costs"].drop(index=result["turnover"].index) == 0.0).all())
+
+    def test_initial_transaction_cost_uses_turnover_one(self):
+        result = portfolios.oos_backtest(
+            asymmetric_returns(70),
+            method="equal_weight",
+            estimation_window=20,
+            transaction_cost_bps=15.0,
+        )
+        first_live = result["first_live_date"]
+        self.assertAlmostEqual(result["turnover"].loc[first_live], 1.0)
+        self.assertAlmostEqual(result["transaction_costs"].loc[first_live], 15.0 / 10000.0)
+        self.assertAlmostEqual(result["diagnostics"].iloc[0]["transaction_cost"], 15.0 / 10000.0)
+
+    def test_net_return_equals_gross_return_minus_transaction_cost(self):
+        result = portfolios.oos_backtest(
+            asymmetric_returns(70),
+            method="equal_weight",
+            estimation_window=20,
+            transaction_cost_bps=10.0,
+        )
+        expected = result["gross_daily_returns"].rename("portfolio_return") - result["transaction_costs"].rename("portfolio_return")
+        pd.testing.assert_series_equal(result["daily_returns"], expected)
+        pd.testing.assert_series_equal(result["growth"], (1.0 + result["daily_returns"]).cumprod().rename("growth_of_one_dollar"))
+
+
+    def test_auto_caps_resolve_by_asset_count(self):
+        cases = [(12, 0.30), (13, 0.18), (31, 0.10)]
+        for n_assets, expected_cap in cases:
+            with self.subTest(n_assets=n_assets):
+                sample = many_asset_returns(n_assets)
+                result = portfolios.optimise_weights(sample, method="equal_weight", max_weight="auto")
+                self.assertEqual(result.diagnostics["requested_max_weight"], "auto")
+                self.assertAlmostEqual(result.diagnostics["resolved_max_weight"], expected_cap)
+                self.assertLessEqual(result.weights.max(), expected_cap + 1e-8)
+
+        backtest = portfolios.oos_backtest(many_asset_returns(13, n_obs=80), method="equal_weight", estimation_window=20, max_weight="auto")
+        self.assertEqual(backtest["settings"]["requested_max_weight"], "auto")
+        self.assertAlmostEqual(backtest["settings"]["resolved_max_weight"], 0.18)
+
+    def test_max_weight_none_remains_unconstrained(self):
+        sample = many_asset_returns(2)
+        result = portfolios.optimise_weights(sample, method="equal_weight", max_weight=None)
+        self.assertIsNone(result.diagnostics["requested_max_weight"])
+        self.assertAlmostEqual(result.diagnostics["resolved_max_weight"], 1.0)
+        self.assertTrue(np.allclose(result.weights.to_numpy(), [0.5, 0.5]))
+
+    def test_winsorisation_uses_only_current_estimation_window(self):
+        returns = asymmetric_returns(70)
+        changed = returns.copy()
+        baseline = portfolios.oos_backtest(returns, method="maximum_sharpe", estimation_window=20)
+        first_date = baseline["target_weights"].index[0]
+        changed.loc[first_date, "volatile"] = 99.0
+        changed.loc[changed.index > first_date, "weak"] = -99.0
+        changed_result = portfolios.oos_backtest(changed, method="maximum_sharpe", estimation_window=20)
+        pd.testing.assert_series_equal(
+            baseline["target_weights"].loc[first_date],
+            changed_result["target_weights"].loc[first_date],
+        )
+
+    def test_robust_covariance_and_sharpe_mean_shrinkage_match_manual_calculation(self):
+        sample = pd.DataFrame(
+            {
+                "A": [-0.20, 0.01, 0.02, 0.03, 0.50],
+                "B": [0.04, 0.03, 0.02, 0.01, -0.10],
+                "C": [0.00, 0.02, 0.04, 0.06, 0.08],
+            },
+            index=pd.date_range("2022-01-01", periods=5),
+        )
+        robust = portfolios._robust_estimation_inputs(
+            sample,
+            periods_per_year=1,
+            method="maximum_sharpe",
+            winsorise_lower_quantile=0.20,
+            winsorise_upper_quantile=0.80,
+            covariance_shrinkage=0.10,
+            covariance_epsilon=1e-6,
+            mean_shrinkage=0.50,
+        )
+        clipped = sample.clip(lower=sample.quantile(0.20), upper=sample.quantile(0.80), axis=1)
+        sample_cov = clipped.cov().to_numpy(dtype=float)
+        expected_cov = 0.90 * sample_cov + 0.10 * np.diag(np.diag(sample_cov)) + np.eye(3) * 1e-6
+        raw_mean = clipped.mean().to_numpy(dtype=float)
+        expected_mu = 0.50 * raw_mean + 0.50 * raw_mean.mean()
+        pd.testing.assert_frame_equal(robust.returns, clipped)
+        self.assertTrue(np.allclose(robust.cov, expected_cov))
+        self.assertTrue(np.allclose(robust.mu, expected_mu))
+
+    def test_realised_oos_asset_returns_are_not_winsorised(self):
+        dates = pd.date_range("2020-01-01", periods=12, freq="D")
+        returns = pd.DataFrame(0.0, index=dates, columns=["A", "B"])
+        returns.loc[dates[5], "A"] = 1.0
+        result = portfolios.oos_backtest(
+            returns,
+            method="equal_weight",
+            estimation_window=5,
+            winsorise_lower_quantile=0.49,
+            winsorise_upper_quantile=0.51,
+        )
+        self.assertAlmostEqual(result["gross_daily_returns"].loc[dates[5]], 0.50)
+
+    def test_forced_optimiser_failure_uses_inverse_volatility_not_equal_weights(self):
+        dates = pd.date_range("2020-01-01", periods=40, freq="D")
+        i = np.arange(40, dtype=float)
+        sample = pd.DataFrame(
+            {
+                "low_vol": 0.001 + 0.001 * np.sin(i),
+                "high_vol": 0.001 + 0.020 * np.sin(i),
+                "mid_vol": 0.001 + 0.005 * np.cos(i),
+            },
+            index=dates,
+        )
+        fake = SimpleNamespace(success=False, status=9, message="forced failure", fun=1.0, x=np.array([np.nan, np.nan, np.nan]))
+        robust = portfolios._robust_estimation_inputs(sample, periods_per_year=252, method="maximum_sharpe")
+        expected = portfolios._inverse_volatility_weights(robust.returns, portfolios._constraint_config(sample.columns))
+        with mock.patch.object(portfolios, "minimize", return_value=fake):
+            result = portfolios.optimise_weights(sample, method="maximum_sharpe")
+        self.assertEqual(result.diagnostics["fallback_method"], "inverse_volatility")
+        pd.testing.assert_series_equal(result.weights, expected)
+        self.assertFalse(np.allclose(result.weights.to_numpy(), np.full(3, 1.0 / 3.0)))
+        self.assertGreater(result.weights["low_vol"], result.weights["high_vol"])
+
+    def test_inverse_volatility_fallback_satisfies_weight_and_crypto_caps(self):
+        dates = pd.date_range("2020-01-01", periods=50, freq="D")
+        i = np.arange(50, dtype=float)
+        sample = pd.DataFrame(
+            {
+                "BTC": 0.001 + 0.001 * np.sin(i),
+                "ETH": 0.001 + 0.002 * np.sin(i / 2.0),
+                "EQ1": 0.001 + 0.010 * np.sin(i / 3.0),
+                "EQ2": 0.001 + 0.012 * np.cos(i / 4.0),
+            },
+            index=dates,
+        )
+        fake = SimpleNamespace(success=False, status=9, message="forced failure", fun=1.0, x=np.full(4, np.nan))
+        with mock.patch.object(portfolios, "minimize", return_value=fake):
+            result = portfolios.optimise_weights(
+                sample,
+                method="risk_parity",
+                max_weight=0.40,
+                crypto_tickers=["BTC", "ETH"],
+                max_crypto_weight=0.30,
+            )
+        self.assertEqual(result.diagnostics["fallback_method"], "inverse_volatility")
+        self.assertLessEqual(result.weights.max(), 0.40 + 1e-8)
+        self.assertLessEqual(result.weights[["BTC", "ETH"]].sum(), 0.30 + 1e-8)
+        self.assertAlmostEqual(result.weights.sum(), 1.0)
+
     def test_periods_per_year_setting_drives_crypto_and_equity_annualisation(self):
         returns = pd.Series([0.01, -0.005, 0.002, 0.004], index=pd.date_range("2020-01-01", periods=4))
         equity = portfolios.performance_metrics(returns, periods_per_year=252)
@@ -160,12 +434,17 @@ class PortfolioTests(unittest.TestCase):
             fun=123.0,
             x=np.array([np.nan, np.nan, np.nan, np.nan]),
         )
+        sample = asymmetric_returns(60)
+        robust = portfolios._robust_estimation_inputs(sample, periods_per_year=252, method="minimum_variance")
+        config = portfolios._constraint_config(sample.columns, max_weight=None)
+        expected = portfolios._inverse_volatility_weights(robust.returns, config)
         with mock.patch.object(portfolios, "minimize", return_value=fake):
-            result = portfolios.optimise_weights(asymmetric_returns(60), method="minimum_variance")
+            result = portfolios.optimise_weights(sample, method="minimum_variance")
         self.assertTrue(result.diagnostics["fallback_used"])
+        self.assertEqual(result.diagnostics["fallback_method"], "inverse_volatility")
         self.assertFalse(result.diagnostics["solver_success"])
         self.assertEqual(result.diagnostics["solver_status"], 9)
-        self.assertTrue(np.allclose(result.weights.to_numpy(), np.full(4, 0.25)))
+        pd.testing.assert_series_equal(result.weights, expected)
 
     def test_initial_turnover_is_one_then_later_turnover_uses_pre_trade_drift(self):
         dates = pd.date_range("2020-01-01", periods=40, freq="D")
