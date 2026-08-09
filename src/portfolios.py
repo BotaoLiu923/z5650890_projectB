@@ -523,7 +523,7 @@ def _rebalance_dates(
 
 
 def _drawdown_from_growth(growth: pd.Series) -> pd.Series:
-    running_max = growth.cummax()
+    running_max = growth.cummax().clip(lower=1.0)
     return growth / running_max - 1.0
 
 

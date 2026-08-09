@@ -539,7 +539,7 @@ class PortfolioTests(unittest.TestCase):
         daily_std = returns.std(ddof=1)
         expected_vol = daily_std * np.sqrt(3)
         expected_sharpe = returns.mean() / daily_std * np.sqrt(3)
-        expected_drawdown = (growth / growth.cummax() - 1.0).min()
+        expected_drawdown = (growth / growth.cummax().clip(lower=1.0) - 1.0).min()
         self.assertAlmostEqual(metrics["annualised_return"], expected_ann_return)
         self.assertAlmostEqual(metrics["annualised_volatility"], expected_vol)
         self.assertAlmostEqual(metrics["sharpe_ratio"], expected_sharpe)
@@ -635,6 +635,19 @@ class PortfolioTests(unittest.TestCase):
         returns = pd.Series([0.2, -0.25, 0.1], index=pd.date_range("2020-01-01", periods=3))
         metrics = portfolios.performance_metrics(returns, periods_per_year=3)
         self.assertAlmostEqual(metrics["max_drawdown"], -0.25)
+
+    def test_drawdown_includes_initial_wealth_of_one_as_peak(self):
+        returns = pd.Series([-0.10, 0.05], index=pd.date_range("2020-01-01", periods=2))
+        growth = (1.0 + returns).cumprod()
+        expected_growth = pd.Series([0.90, 0.945], index=returns.index)
+        expected_drawdown = pd.Series([-0.10, -0.055], index=returns.index)
+
+        actual_drawdown = portfolios._drawdown_from_growth(growth)
+        metrics = portfolios.performance_metrics(returns, periods_per_year=2)
+
+        pd.testing.assert_series_equal(growth, expected_growth)
+        pd.testing.assert_series_equal(actual_drawdown, expected_drawdown)
+        self.assertAlmostEqual(metrics["max_drawdown"], -0.10)
 
 
 if __name__ == "__main__":

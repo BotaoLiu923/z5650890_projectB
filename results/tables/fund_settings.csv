@@ -1,0 +1,15 @@
+fund,asset_family,method,periods_per_year,estimation_window,rebalance_step,transaction_cost_bps,requested_max_weight,resolved_max_weight,max_crypto_weight,alpha,sentiment_minimum_history,sentiment_signal_scale,enhanced
+Combined Equal Weight,Combined,equal_weight,252,252,21,10.0,auto,0.1,0.25,,,,False
+Combined Maximum Sharpe,Combined,maximum_sharpe,252,252,21,10.0,auto,0.1,0.25,,,,False
+Combined Minimum Variance,Combined,minimum_variance,252,252,21,10.0,auto,0.1,0.25,,,,False
+Combined Minimum Variance + Sentiment,Combined,minimum_variance_sentiment,252,252,21,10.0,auto,0.1,0.25,0.35,60.0,2.5,True
+Combined Risk Parity,Combined,risk_parity,252,252,21,10.0,auto,0.1,0.25,,,,False
+Crypto Equal Weight,Crypto,equal_weight,365,365,30,10.0,auto,0.3,,,,,False
+Crypto Maximum Sharpe,Crypto,maximum_sharpe,365,365,30,10.0,auto,0.3,,,,,False
+Crypto Minimum Variance,Crypto,minimum_variance,365,365,30,10.0,auto,0.3,,,,,False
+Crypto Risk Parity,Crypto,risk_parity,365,365,30,10.0,auto,0.3,,,,,False
+Equity Equal Weight,Equity,equal_weight,252,252,21,10.0,auto,0.1,,,,,False
+Equity Maximum Sharpe,Equity,maximum_sharpe,252,252,21,10.0,auto,0.1,,,,,False
+Equity Minimum Variance,Equity,minimum_variance,252,252,21,10.0,auto,0.1,,,,,False
+Equity Minimum Variance + Sentiment,Equity,minimum_variance_sentiment,252,252,21,10.0,auto,0.1,,0.35,60.0,2.5,True
+Equity Risk Parity,Equity,risk_parity,252,252,21,10.0,auto,0.1,,,,,False
