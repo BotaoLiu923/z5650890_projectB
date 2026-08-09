@@ -2,12 +2,14 @@
 
 The functions here are intentionally reusable across equity, crypto, and
 combined return panels. Optimisers use annualised inputs for numerical scaling,
-while the backtest applies target weights at monthly rebalance dates and lets
-weights drift between rebalances.
+while the backtest uses monthly-first-available rebalancing by default, supports
+a fixed-observation schedule through ``rebalance_step``, and lets weights drift
+between rebalances.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+from numbers import Integral
 from typing import Callable, Iterable, Literal
 
 import numpy as np
@@ -510,13 +512,23 @@ def _monthly_rebalance_dates(index: pd.DatetimeIndex, start_pos: int) -> list[pd
     return frame.groupby("month", sort=True)["date"].first().tolist()
 
 
+def _rebalance_dates(
+    index: pd.DatetimeIndex,
+    start_pos: int,
+    rebalance_step: int | None,
+) -> list[pd.Timestamp]:
+    if rebalance_step is None:
+        return _monthly_rebalance_dates(index, start_pos)
+    return index[range(start_pos, len(index), rebalance_step)].tolist()
+
+
 def _drawdown_from_growth(growth: pd.Series) -> pd.Series:
     running_max = growth.cummax()
     return growth / running_max - 1.0
 
 
 def performance_metrics(daily_returns: pd.Series, periods_per_year: int = 252) -> dict:
-    """Annualised geometric return, volatility, Sharpe, and max drawdown."""
+    """Calculate performance and downside-risk metrics from daily net returns."""
     returns = pd.Series(daily_returns, dtype=float).dropna()
     if returns.empty:
         return {
@@ -524,6 +536,11 @@ def performance_metrics(daily_returns: pd.Series, periods_per_year: int = 252) -
             "annualised_volatility": np.nan,
             "sharpe_ratio": np.nan,
             "max_drawdown": np.nan,
+            "annualised_downside_deviation": np.nan,
+            "sortino_ratio": np.nan,
+            "daily_var_95": np.nan,
+            "daily_cvar_95": np.nan,
+            "positive_day_rate": np.nan,
         }
     growth = (1.0 + returns).cumprod()
     total_growth = float(growth.iloc[-1])
@@ -532,11 +549,29 @@ def performance_metrics(daily_returns: pd.Series, periods_per_year: int = 252) -
     annualised_volatility = float(daily_std * np.sqrt(periods_per_year)) if len(returns) > 1 else 0.0
     sharpe = float(returns.mean() / daily_std * np.sqrt(periods_per_year)) if daily_std > 1e-16 else np.nan
     max_drawdown = float(_drawdown_from_growth(growth).min())
+    downside_daily = returns.clip(upper=0.0)
+    daily_downside_deviation = float(np.sqrt(np.mean(np.square(downside_daily))))
+    annualised_downside_deviation = float(daily_downside_deviation * np.sqrt(periods_per_year))
+    sortino = (
+        float(returns.mean() / daily_downside_deviation * np.sqrt(periods_per_year))
+        if daily_downside_deviation > 1e-16
+        else np.nan
+    )
+    q05 = float(returns.quantile(0.05))
+    tail = returns.loc[returns <= q05]
+    daily_var_95 = float(max(0.0, -q05))
+    daily_cvar_95 = float(max(0.0, -float(tail.mean()))) if not tail.empty else np.nan
+    positive_day_rate = float((returns > 0.0).mean())
     return {
         "annualised_return": float(annualised_return),
         "annualised_volatility": float(annualised_volatility),
         "sharpe_ratio": float(sharpe) if np.isfinite(sharpe) else np.nan,
         "max_drawdown": max_drawdown,
+        "annualised_downside_deviation": annualised_downside_deviation,
+        "sortino_ratio": float(sortino) if np.isfinite(sortino) else np.nan,
+        "daily_var_95": daily_var_95,
+        "daily_cvar_95": daily_cvar_95,
+        "positive_day_rate": positive_day_rate,
     }
 
 
@@ -554,18 +589,27 @@ def oos_backtest(
     covariance_shrinkage: float = 0.10,
     covariance_epsilon: float = 1e-10,
     mean_shrinkage: float = 0.50,
+    rebalance_step: int | None = None,
 ) -> dict:
-    """Run a strict monthly walk-forward out-of-sample portfolio backtest.
+    """Run a strict walk-forward out-of-sample portfolio backtest.
 
     A rebalance on date t estimates weights from the complete window ending at
     t-1, applies those target weights to the date-t return, and then lets the
-    realised weights drift until the next monthly rebalance.
+    realised weights drift until the next rebalance. By default, rebalancing is
+    monthly on the first available observation; ``rebalance_step`` selects a
+    fixed-observation schedule instead.
     """
     method = _canonical_method(method)
     if estimation_window <= 0:
         raise ValueError("estimation_window must be positive")
     if periods_per_year <= 0:
         raise ValueError("periods_per_year must be positive")
+    if rebalance_step is not None:
+        if isinstance(rebalance_step, (bool, np.bool_)) or not isinstance(rebalance_step, Integral):
+            raise TypeError("rebalance_step must be None or a positive integer")
+        if rebalance_step <= 0:
+            raise ValueError("rebalance_step must be a positive integer")
+        rebalance_step = int(rebalance_step)
     transaction_cost_bps = float(transaction_cost_bps)
     if not np.isfinite(transaction_cost_bps) or transaction_cost_bps < 0.0:
         raise ValueError("transaction_cost_bps must be a non-negative finite number")
@@ -584,9 +628,15 @@ def oos_backtest(
         raise ValueError("returns length must exceed the estimation window")
 
     start_pos = estimation_window
-    rebalance_dates = set(_monthly_rebalance_dates(panel.index, start_pos))
-    if not rebalance_dates:
+    scheduled_rebalance_dates = _rebalance_dates(panel.index, start_pos, rebalance_step)
+    rebalance_dates = set(scheduled_rebalance_dates)
+    if not scheduled_rebalance_dates:
         raise ValueError("no live rebalance dates are available after the estimation window")
+    holding_ends = {
+        date: panel.index[panel.index.get_loc(next_date) - 1]
+        for date, next_date in zip(scheduled_rebalance_dates, scheduled_rebalance_dates[1:])
+    }
+    holding_ends[scheduled_rebalance_dates[-1]] = panel.index[-1]
 
     assets = panel.columns
     full_config = _constraint_config(
@@ -653,17 +703,25 @@ def oos_backtest(
             diag = {
                 "method": method,
                 "rebalance_date": date,
+                "training_start": window.index[0],
+                "training_end": window.index[-1],
+                "holding_end": holding_ends[date],
+                "n_training_observations": int(len(window)),
                 "estimation_start": window.index[0],
                 "estimation_end": window.index[-1],
                 "estimation_observations": int(len(window)),
                 "weight_sum": float(new_target.sum()),
+                "minimum_target_weight": float(new_target.min()),
+                "maximum_target_weight": float(new_target.max()),
                 "min_weight": float(new_target.min()),
                 "max_weight": float(new_target.max()),
                 "requested_max_weight": _format_setting(full_config.requested_max_weight),
                 "configured_max_weight": float(full_config.max_weight),
                 "resolved_max_weight": float(full_config.max_weight),
+                "configured_crypto_sleeve_weight": full_config.max_crypto_weight,
                 "configured_max_crypto_weight": full_config.max_crypto_weight,
                 "crypto_cap_applied": full_config.crypto_cap_applied,
+                "actual_crypto_sleeve_weight": float(new_target.reindex(full_config.crypto_assets).fillna(0.0).sum()),
                 "crypto_sleeve_weight": float(new_target.reindex(full_config.crypto_assets).fillna(0.0).sum()),
                 "pre_trade_weight_sum": float(pre_trade.sum()),
                 "turnover": float(turnover),
@@ -703,6 +761,9 @@ def oos_backtest(
     actual.index.name = "date"
     turnover = pd.Series(dict(turnovers), name="turnover", dtype=float).sort_index()
     diagnostics_frame = pd.DataFrame(diagnostics)
+    metrics = performance_metrics(oos_returns, periods_per_year=periods_per_year)
+    metrics["average_rebalance_turnover"] = float(turnover.mean()) if not turnover.empty else np.nan
+    schedule_convention = "monthly_first_available" if rebalance_step is None else "fixed_observation"
 
     return {
         "daily_returns": oos_returns,
@@ -713,14 +774,16 @@ def oos_backtest(
         "target_weights": target,
         "actual_weights": actual,
         "turnover": turnover,
-        "metrics": performance_metrics(oos_returns, periods_per_year=periods_per_year),
+        "metrics": metrics,
         "diagnostics": diagnostics_frame,
         "first_live_date": oos_returns.index[0] if not oos_returns.empty else pd.NaT,
         "settings": {
             "method": method,
             "estimation_window": int(estimation_window),
             "periods_per_year": int(periods_per_year),
-            "rebalance_frequency": "monthly_first_available",
+            "rebalance_step": rebalance_step,
+            "rebalance_schedule": schedule_convention,
+            "rebalance_frequency": schedule_convention,
             "risk_free_rate_annual": 0.0,
             "transaction_cost": float(transaction_cost_bps / 10000.0),
             "transaction_cost_bps": float(transaction_cost_bps),
@@ -736,6 +799,7 @@ def oos_backtest(
             "covariance_epsilon": float(covariance_epsilon),
             "mean_shrinkage": float(mean_shrinkage),
             "turnover_convention": "initial_cash_to_invested_equals_1; later_rebalances_half_sum_abs_drifted_weights",
+            "average_rebalance_turnover_convention": "mean_of_rebalance_turnover_including_initial_cash_to_invested_turnover_of_1",
         },
     }
 

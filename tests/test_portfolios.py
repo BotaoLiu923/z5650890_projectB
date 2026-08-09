@@ -100,6 +100,76 @@ class PortfolioTests(unittest.TestCase):
         self.assertLess(len(target_dates), len(result["daily_returns"]))
         self.assertEqual(len(target_dates.to_period("M")), target_dates.to_period("M").nunique())
 
+    def test_rebalance_step_none_preserves_monthly_first_available_schedule(self):
+        returns = asymmetric_returns(120)
+        result = portfolios.oos_backtest(
+            returns,
+            method="equal_weight",
+            estimation_window=20,
+            rebalance_step=None,
+        )
+        live_dates = returns.index[20:]
+        expected = pd.Series(live_dates, index=live_dates).groupby(live_dates.to_period("M")).first()
+        pd.testing.assert_index_equal(result["target_weights"].index, pd.DatetimeIndex(expected.to_numpy(), name="date"))
+        self.assertEqual(result["settings"]["rebalance_schedule"], "monthly_first_available")
+        self.assertIsNone(result["settings"]["rebalance_step"])
+
+    def test_rebalance_step_21_selects_exact_observation_positions(self):
+        returns = asymmetric_returns(115)
+        result = portfolios.oos_backtest(
+            returns,
+            method="equal_weight",
+            estimation_window=20,
+            rebalance_step=21,
+        )
+        expected = pd.DatetimeIndex(returns.index[range(20, len(returns), 21)], name="date")
+        pd.testing.assert_index_equal(result["target_weights"].index, expected)
+        self.assertEqual(result["first_live_date"], returns.index[20])
+        self.assertEqual(result["settings"]["rebalance_schedule"], "fixed_observation")
+
+    def test_rebalance_step_30_selects_exact_observation_positions(self):
+        returns = asymmetric_returns(130)
+        result = portfolios.oos_backtest(
+            returns,
+            method="equal_weight",
+            estimation_window=25,
+            rebalance_step=30,
+        )
+        expected = pd.DatetimeIndex(returns.index[range(25, len(returns), 30)], name="date")
+        pd.testing.assert_index_equal(result["target_weights"].index, expected)
+        self.assertEqual(result["first_live_date"], returns.index[25])
+
+    def test_fixed_step_audit_has_lagged_training_and_complete_holding_blocks(self):
+        returns = asymmetric_returns(95)
+        irregular_dates = pd.bdate_range("2020-01-01", periods=96).delete(41)
+        returns.index = irregular_dates
+        result = portfolios.oos_backtest(
+            returns,
+            method="minimum_variance",
+            estimation_window=20,
+            rebalance_step=21,
+            transaction_cost_bps=5.0,
+        )
+        audit = result["diagnostics"].reset_index(drop=True)
+        required = {
+            "training_start", "training_end", "rebalance_date", "holding_end",
+            "n_training_observations", "weight_sum", "minimum_target_weight",
+            "maximum_target_weight", "requested_max_weight", "resolved_max_weight",
+            "configured_crypto_sleeve_weight", "actual_crypto_sleeve_weight",
+            "solver_success", "solver_status", "solver_message", "fallback_used",
+            "fallback_method", "turnover", "transaction_cost_bps", "transaction_cost",
+        }
+        self.assertTrue(required.issubset(audit.columns))
+        self.assertTrue((audit["training_end"] < audit["rebalance_date"]).all())
+        self.assertTrue((audit["n_training_observations"] == 20).all())
+        for row_number in range(len(audit) - 1):
+            next_rebalance = audit.loc[row_number + 1, "rebalance_date"]
+            next_position = returns.index.get_loc(next_rebalance)
+            expected_end = returns.index[next_position - 1]
+            self.assertEqual(audit.loc[row_number, "holding_end"], expected_end)
+            self.assertLess(audit.loc[row_number, "holding_end"], next_rebalance)
+        self.assertEqual(audit.iloc[-1]["holding_end"], result["daily_returns"].index[-1])
+
     def test_actual_weights_drift_between_rebalances_after_unequal_returns(self):
         dates = pd.date_range("2020-01-01", periods=40, freq="D")
         returns = pd.DataFrame(0.0, index=dates, columns=["A", "B"])
@@ -314,6 +384,55 @@ class PortfolioTests(unittest.TestCase):
             changed_result["target_weights"].loc[first_date],
         )
 
+    def test_fixed_step_future_returns_cannot_change_formed_target_weight(self):
+        returns = asymmetric_returns(120)
+        baseline = portfolios.oos_backtest(
+            returns,
+            method="maximum_sharpe",
+            estimation_window=40,
+            rebalance_step=21,
+        )
+        formed_date = baseline["target_weights"].index[1]
+        changed = returns.copy()
+        changed.loc[changed.index >= formed_date, "volatile"] = 50.0
+        changed_result = portfolios.oos_backtest(
+            changed,
+            method="maximum_sharpe",
+            estimation_window=40,
+            rebalance_step=21,
+        )
+        pd.testing.assert_series_equal(
+            baseline["target_weights"].loc[formed_date],
+            changed_result["target_weights"].loc[formed_date],
+        )
+
+    def test_transaction_costs_occur_only_on_fixed_step_rebalance_dates(self):
+        returns = asymmetric_returns(110)
+        result = portfolios.oos_backtest(
+            returns,
+            method="equal_weight",
+            estimation_window=20,
+            rebalance_step=21,
+            transaction_cost_bps=25.0,
+        )
+        expected = pd.DatetimeIndex(returns.index[range(20, len(returns), 21)])
+        pd.testing.assert_index_equal(result["turnover"].index, expected)
+        non_rebalance_costs = result["transaction_costs"].drop(index=expected)
+        self.assertTrue((non_rebalance_costs == 0.0).all())
+        self.assertTrue((result["transaction_costs"].loc[expected] > 0.0).all())
+
+    def test_invalid_rebalance_step_values_raise_clear_errors(self):
+        returns = asymmetric_returns(50)
+        for invalid in (True, np.bool_(False), 0, -1, 1.5, "21"):
+            with self.subTest(rebalance_step=invalid):
+                with self.assertRaisesRegex((TypeError, ValueError), "rebalance_step.*positive integer"):
+                    portfolios.oos_backtest(
+                        returns,
+                        method="equal_weight",
+                        estimation_window=10,
+                        rebalance_step=invalid,
+                    )
+
     def test_robust_covariance_and_sharpe_mean_shrinkage_match_manual_calculation(self):
         sample = pd.DataFrame(
             {
@@ -425,6 +544,54 @@ class PortfolioTests(unittest.TestCase):
         self.assertAlmostEqual(metrics["annualised_volatility"], expected_vol)
         self.assertAlmostEqual(metrics["sharpe_ratio"], expected_sharpe)
         self.assertAlmostEqual(metrics["max_drawdown"], expected_drawdown)
+
+    def test_advanced_metrics_match_manual_deterministic_calculations(self):
+        returns = pd.Series(
+            [0.04, -0.02, 0.00, -0.06, 0.03],
+            index=pd.date_range("2020-01-01", periods=5),
+        )
+        periods_per_year = 5
+        metrics = portfolios.performance_metrics(returns, periods_per_year=periods_per_year)
+        downside = np.minimum(returns.to_numpy(dtype=float), 0.0)
+        daily_downside = float(np.sqrt(np.mean(downside ** 2)))
+        q05 = float(np.quantile(returns.to_numpy(dtype=float), 0.05))
+        tail = returns.loc[returns <= q05]
+        self.assertAlmostEqual(
+            metrics["annualised_downside_deviation"],
+            daily_downside * np.sqrt(periods_per_year),
+        )
+        self.assertAlmostEqual(
+            metrics["sortino_ratio"],
+            returns.mean() / daily_downside * np.sqrt(periods_per_year),
+        )
+        self.assertAlmostEqual(metrics["daily_var_95"], max(0.0, -q05))
+        self.assertAlmostEqual(metrics["daily_cvar_95"], max(0.0, -float(tail.mean())))
+        self.assertAlmostEqual(metrics["positive_day_rate"], 2.0 / 5.0)
+        self.assertGreaterEqual(metrics["daily_var_95"], 0.0)
+        self.assertGreaterEqual(metrics["daily_cvar_95"], 0.0)
+
+    def test_var_and_cvar_are_positive_loss_amounts(self):
+        returns = pd.Series([-0.10, -0.04, 0.01, 0.02])
+        metrics = portfolios.performance_metrics(returns, periods_per_year=4)
+        self.assertGreater(metrics["daily_var_95"], 0.0)
+        self.assertGreater(metrics["daily_cvar_95"], 0.0)
+
+    def test_average_rebalance_turnover_matches_series_and_includes_initial_one(self):
+        result = portfolios.oos_backtest(
+            asymmetric_returns(110),
+            method="equal_weight",
+            estimation_window=20,
+            rebalance_step=21,
+        )
+        self.assertEqual(result["turnover"].iloc[0], 1.0)
+        self.assertAlmostEqual(
+            result["metrics"]["average_rebalance_turnover"],
+            float(result["turnover"].mean()),
+        )
+        self.assertIn(
+            "including_initial_cash_to_invested_turnover_of_1",
+            result["settings"]["average_rebalance_turnover_convention"],
+        )
 
     def test_optimiser_failure_is_reported_and_uses_fallback(self):
         fake = SimpleNamespace(
