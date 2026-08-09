@@ -7,6 +7,8 @@ performed upstream in :mod:`src.features`; this module aggregates the resulting
 from __future__ import annotations
 
 from collections.abc import Iterable
+import math
+from numbers import Integral, Real
 from typing import Any
 
 import pandas as pd
@@ -41,6 +43,11 @@ SECTOR_INDEX_COLUMNS = [
     "covered_ticker_count",
     "headline_count",
     "coverage_ratio",
+    "historical_sentiment_mean",
+    "historical_sentiment_std",
+    "standardised_sentiment_score",
+    "lagged_sentiment_signal",
+    "signal_available",
 ]
 
 
@@ -139,6 +146,63 @@ def _validate_ticker_sector_mapping(scores: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def _validate_standardisation_parameters(
+    minimum_history: int,
+    signal_scale: float,
+) -> tuple[int, float]:
+    if (
+        isinstance(minimum_history, bool)
+        or not isinstance(minimum_history, Integral)
+        or minimum_history <= 0
+    ):
+        raise ValueError("minimum_history must be a positive integer")
+    if (
+        isinstance(signal_scale, bool)
+        or not isinstance(signal_scale, Real)
+        or not math.isfinite(float(signal_scale))
+        or signal_scale <= 0
+    ):
+        raise ValueError("signal_scale must be positive and finite")
+    return int(minimum_history), float(signal_scale)
+
+
+def _add_historical_standardisation(
+    sector_index: pd.DataFrame,
+    *,
+    minimum_history: int,
+    signal_scale: float,
+) -> pd.DataFrame:
+    """Add expanding, strictly historical sector z-scores and tradable signals."""
+    minimum_history, signal_scale = _validate_standardisation_parameters(
+        minimum_history, signal_scale
+    )
+    work = sector_index.copy(deep=True)
+    grouped = work.groupby("sector", sort=False)["sentiment_score"]
+    work["historical_sentiment_mean"] = grouped.transform(
+        lambda values: values.expanding(
+            min_periods=minimum_history
+        ).mean().shift(1)
+    )
+    work["historical_sentiment_std"] = grouped.transform(
+        lambda values: values.expanding(
+            min_periods=minimum_history
+        ).std(ddof=1).shift(1)
+    )
+    valid_std = work["historical_sentiment_std"].gt(0)
+    work["standardised_sentiment_score"] = (
+        (work["sentiment_score"] - work["historical_sentiment_mean"])
+        / work["historical_sentiment_std"]
+    ).where(valid_std)
+    work["lagged_sentiment_signal"] = (
+        work.groupby("sector", sort=False)["standardised_sentiment_score"]
+        .shift(1)
+        .div(signal_scale)
+        .clip(lower=-1.0, upper=1.0)
+    )
+    work["signal_available"] = work["lagged_sentiment_signal"].notna()
+    return work
+
+
 def aggregate_ticker_day_sentiment(
     scores: pd.DataFrame,
     equity_trading_calendar: Iterable[Any] | None = None,
@@ -207,8 +271,14 @@ def aggregate_ticker_day_sentiment(
 def sector_sentiment_index(
     scores: pd.DataFrame,
     equity_trading_calendar: Iterable[Any] | None = None,
+    *,
+    minimum_history: int = 60,
+    signal_scale: float = 2.5,
 ) -> pd.DataFrame:
-    """Build a ticker-equal-weight sector index and lag it one trading observation."""
+    """Build raw and historically standardised ticker-equal-weight sector signals."""
+    minimum_history, signal_scale = _validate_standardisation_parameters(
+        minimum_history, signal_scale
+    )
     ticker_days = aggregate_ticker_day_sentiment(
         scores, equity_trading_calendar
     )
@@ -234,10 +304,18 @@ def sector_sentiment_index(
     index["lagged_sentiment_score"] = index.groupby(
         "sector", sort=False
     )["sentiment_score"].shift(1)
+    index = _add_historical_standardisation(
+        index,
+        minimum_history=minimum_history,
+        signal_scale=signal_scale,
+    )
     out = index.loc[:, SECTOR_INDEX_COLUMNS].copy()
     out.attrs["diagnostics"] = {
         "ticker_day_rows": int(len(ticker_days)),
         "sector_count": int(out["sector"].nunique()),
+        "minimum_history": minimum_history,
+        "signal_scale": signal_scale,
+        "available_signal_rows": int(out["signal_available"].sum()),
     }
     return out
 

@@ -45,6 +45,22 @@ def headline_panel() -> pd.DataFrame:
     )
 
 
+def single_sector_scores(
+    values: list[float],
+    dates: pd.DatetimeIndex | None = None,
+) -> pd.DataFrame:
+    if dates is None:
+        dates = pd.date_range("2023-01-02", periods=len(values), freq="B")
+    return pd.DataFrame(
+        {
+            "trading_date": dates,
+            "ticker": ["A"] * len(values),
+            "sector": ["Tech"] * len(values),
+            "sentiment_score": values,
+        }
+    )
+
+
 class SentimentTests(unittest.TestCase):
     def test_required_columns_are_validated(self):
         with self.assertRaisesRegex(ValueError, "missing required columns.*title"):
@@ -258,6 +274,155 @@ class SentimentTests(unittest.TestCase):
                 expected.reset_index(drop=True),
                 check_names=False,
             )
+
+    def test_historical_standardisation_uses_strictly_prior_observations(self):
+        scores = single_sector_scores([1.0, 3.0, 5.0, 7.0])
+
+        index = sentiment.sector_sentiment_index(scores, minimum_history=2)
+
+        first_valid = index.iloc[2]
+        self.assertAlmostEqual(first_valid["historical_sentiment_mean"], 2.0)
+        self.assertAlmostEqual(
+            first_valid["historical_sentiment_std"], 2.0 ** 0.5
+        )
+        self.assertAlmostEqual(
+            first_valid["standardised_sentiment_score"], 3.0 / (2.0 ** 0.5)
+        )
+        next_row = index.iloc[3]
+        self.assertAlmostEqual(next_row["historical_sentiment_mean"], 3.0)
+        self.assertAlmostEqual(next_row["historical_sentiment_std"], 2.0)
+        self.assertAlmostEqual(next_row["standardised_sentiment_score"], 2.0)
+        self.assertTrue(
+            index.loc[:1, "standardised_sentiment_score"].isna().all()
+        )
+
+    def test_standardised_observation_becomes_tradable_next_observation(self):
+        dates = pd.to_datetime(
+            [
+                "2023-01-05",
+                "2023-01-06",
+                "2023-01-09",
+                "2023-01-10",
+                "2023-01-13",
+            ]
+        )
+        scores = single_sector_scores([1.0, 3.0, 5.0, 7.0, 9.0], dates)
+
+        index = sentiment.sector_sentiment_index(
+            scores, dates, minimum_history=2
+        ).set_index("trading_date")
+
+        self.assertFalse(index.loc[dates[2], "signal_available"])
+        self.assertTrue(index.loc[dates[3], "signal_available"])
+        expected = (3.0 / (2.0 ** 0.5)) / 2.5
+        self.assertAlmostEqual(
+            index.loc[dates[3], "lagged_sentiment_signal"], expected
+        )
+        self.assertTrue(index.loc[:dates[2], "lagged_sentiment_signal"].isna().all())
+        self.assertAlmostEqual(
+            index.loc[dates[4], "lagged_sentiment_signal"], 2.0 / 2.5
+        )
+
+    def test_date_t_and_future_mutation_cannot_change_date_t_signal(self):
+        dates = pd.date_range("2023-01-02", periods=6, freq="B")
+        original = single_sector_scores([1.0, 3.0, 5.0, 7.0, 9.0, 11.0], dates)
+        mutated = original.copy(deep=True)
+        mutated.loc[3:, "sentiment_score"] = [700.0, -900.0, 1200.0]
+
+        baseline = sentiment.sector_sentiment_index(
+            original, dates, minimum_history=2
+        )
+        changed = sentiment.sector_sentiment_index(
+            mutated, dates, minimum_history=2
+        )
+
+        for column in [
+            "historical_sentiment_mean",
+            "historical_sentiment_std",
+            "standardised_sentiment_score",
+        ]:
+            self.assertAlmostEqual(baseline.loc[2, column], changed.loc[2, column])
+        self.assertAlmostEqual(
+            baseline.loc[3, "lagged_sentiment_signal"],
+            changed.loc[3, "lagged_sentiment_signal"],
+        )
+        self.assertNotAlmostEqual(
+            baseline["sentiment_score"].mean(), changed["sentiment_score"].mean()
+        )
+
+    def test_signal_is_clipped_to_unit_interval(self):
+        dates = pd.date_range("2023-01-02", periods=4, freq="B")
+        positive = single_sector_scores([0.0, 0.01, 100.0, 100.0], dates)
+        negative = single_sector_scores([0.0, -0.01, -100.0, -100.0], dates)
+
+        positive_index = sentiment.sector_sentiment_index(
+            positive, dates, minimum_history=2
+        )
+        negative_index = sentiment.sector_sentiment_index(
+            negative, dates, minimum_history=2
+        )
+
+        self.assertEqual(positive_index.loc[3, "lagged_sentiment_signal"], 1.0)
+        self.assertEqual(negative_index.loc[3, "lagged_sentiment_signal"], -1.0)
+        for index in [positive_index, negative_index]:
+            available = index.loc[index["signal_available"], "lagged_sentiment_signal"]
+            self.assertTrue(available.between(-1.0, 1.0).all())
+
+    def test_zero_volatility_and_insufficient_history_remain_unavailable(self):
+        scores = single_sector_scores([0.0, 0.0, 1.0, 2.0, 3.0])
+
+        index = sentiment.sector_sentiment_index(scores, minimum_history=2)
+
+        self.assertTrue(index.loc[:1, "historical_sentiment_mean"].isna().all())
+        self.assertEqual(index.loc[2, "historical_sentiment_std"], 0.0)
+        self.assertTrue(pd.isna(index.loc[2, "standardised_sentiment_score"]))
+        self.assertTrue(index.loc[:3, "lagged_sentiment_signal"].isna().all())
+        self.assertTrue(index.loc[4, "signal_available"])
+        pd.testing.assert_series_equal(
+            index["signal_available"],
+            index["lagged_sentiment_signal"].notna(),
+            check_names=False,
+        )
+
+    def test_historical_benchmark_is_not_recomputed_from_full_sample(self):
+        dates = pd.date_range("2023-01-02", periods=5, freq="B")
+        short = single_sector_scores([1.0, 3.0, 5.0], dates[:3])
+        extended = single_sector_scores([1.0, 3.0, 5.0, 1000.0, -1000.0], dates)
+
+        short_index = sentiment.sector_sentiment_index(
+            short, dates[:3], minimum_history=2
+        )
+        extended_index = sentiment.sector_sentiment_index(
+            extended, dates, minimum_history=2
+        )
+
+        for column in [
+            "historical_sentiment_mean",
+            "historical_sentiment_std",
+            "standardised_sentiment_score",
+        ]:
+            self.assertAlmostEqual(short_index.loc[2, column], extended_index.loc[2, column])
+        self.assertAlmostEqual(extended_index.loc[2, "historical_sentiment_mean"], 2.0)
+
+    def test_invalid_standardisation_parameters_raise_clear_errors(self):
+        scores = single_sector_scores([0.1, 0.2, 0.3])
+
+        for invalid in [0, -1, 1.5, True]:
+            with self.subTest(minimum_history=invalid):
+                with self.assertRaisesRegex(
+                    ValueError, "minimum_history must be a positive integer"
+                ):
+                    sentiment.sector_sentiment_index(
+                        scores, minimum_history=invalid
+                    )
+        for invalid in [0.0, -1.0, float("inf"), float("nan"), True]:
+            with self.subTest(signal_scale=invalid):
+                with self.assertRaisesRegex(
+                    ValueError, "signal_scale must be positive and finite"
+                ):
+                    sentiment.sector_sentiment_index(
+                        scores, signal_scale=invalid
+                    )
 
 
 if __name__ == "__main__":

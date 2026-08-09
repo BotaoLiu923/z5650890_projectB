@@ -59,7 +59,7 @@ class RobustInputs:
 
 
 def auto_max_weight(n_assets: int) -> float:
-    """Tutor-specified automatic single-asset cap."""
+    """Return the project's dynamic long-only single-asset cap."""
     if n_assets <= 0:
         raise ValueError("n_assets must be positive")
     if n_assets <= 12:
