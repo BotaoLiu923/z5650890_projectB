@@ -65,7 +65,8 @@ def _prepare_weights(weights, ticker_sectors, crypto_tickers, fund, method):
         if mapping["ticker"].duplicated().any():
             raise ValueError("ticker_sectors contains duplicate ticker keys")
         out = out.merge(mapping, on="ticker", how="left", validate="many_to_one")
-        conflict = out["sector"].notna() & out["_sector"].notna() & out["sector"].ne(out["_sector"])
+        comparable = out["sector"].notna() & out["_sector"].notna()
+        conflict = out.loc[comparable, "sector"].ne(out.loc[comparable, "_sector"])
         if conflict.any():
             raise ValueError("conflicting ticker sector mappings")
         out["sector"] = out["sector"].fillna(out["_sector"])

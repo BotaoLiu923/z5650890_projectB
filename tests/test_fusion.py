@@ -63,6 +63,33 @@ class FusionTests(unittest.TestCase):
         self.assertFalse(out.loc["A", "signal_available"])
         self.assertFalse(out.loc["B", "signal_available"])
 
+    def test_pd_na_sectors_are_filled_from_ticker_mapping(self):
+        weights = pd.DataFrame({
+            "rebalance_date": [self.date] * 3,
+            "ticker": ["A", "B", "BTC"],
+            "weight": [0.4, 0.4, 0.2],
+            "sector": [pd.NA, "Health", pd.NA],
+        })
+        out = fusion.apply_sentiment(
+            weights, self.sentiment, ticker_sectors=self.mapping,
+            crypto_tickers=["BTC"], max_weight=0.6,
+        ).set_index("ticker")
+        self.assertEqual(out.loc["A", "sector"], "Tech")
+        self.assertEqual(out.loc["B", "sector"], "Health")
+
+    def test_non_missing_sector_conflict_still_raises(self):
+        weights = pd.DataFrame({
+            "rebalance_date": [self.date] * 3,
+            "ticker": ["A", "B", "BTC"],
+            "weight": [0.4, 0.4, 0.2],
+            "sector": ["Energy", "Health", pd.NA],
+        })
+        with self.assertRaisesRegex(ValueError, "conflicting ticker sector mappings"):
+            fusion.apply_sentiment(
+                weights, self.sentiment, ticker_sectors=self.mapping,
+                crypto_tickers=["BTC"], max_weight=0.6,
+            )
+
     def test_future_mutation_cannot_change_earlier_weights(self):
         future = pd.concat([self.sentiment, pd.DataFrame({
             "trading_date": [pd.Timestamp("2022-01-11")] * 2,
