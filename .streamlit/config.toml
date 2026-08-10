@@ -1,3 +1,15 @@
+[theme]
+base = "light"
+primaryColor = "#167C75"
+backgroundColor = "#F7F9FC"
+secondaryBackgroundColor = "#EAF0F6"
+textColor = "#17212B"
+font = "sans-serif"
+linkColor = "#17365D"
+borderColor = "#DDE3EA"
+showWidgetBorder = true
+baseRadius = "medium"
+
 [server]
 headless = true
 
