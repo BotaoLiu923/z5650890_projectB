@@ -15,5 +15,3 @@ Codex initially used CAGR divided by volatility for Sharpe and recorded initial 
 
 ## What I changed and why
 I corrected Sharpe to use arithmetic mean returns, set initial turnover to 1.0 and added independent tests. All tests passed. The concentration evidence motivates robust constraints in the next stage.
-
----
