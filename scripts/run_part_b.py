@@ -446,6 +446,9 @@ def main():
     artifacts = build_artifacts()
     diagnostics = validate_artifacts(artifacts)
     _write_artifacts(artifacts)
+    from scripts import generate_figures
+
+    figure_paths = generate_figures.generate_all_figures(PROJECT_ROOT)
     elapsed = time.perf_counter() - started
     print("Build complete.")
     print(f"Runtime: {elapsed:.3f} seconds")
@@ -453,6 +456,8 @@ def main():
     print(f"OOS dates: {diagnostics['first_oos_date']:%Y-%m-%d} to {diagnostics['last_oos_date']:%Y-%m-%d}")
     for name, path in ARTIFACT_PATHS.items():
         print(f"{path.relative_to(PROJECT_ROOT)}: {len(artifacts[name]):,} rows")
+    for path in figure_paths:
+        print(f"{path.relative_to(PROJECT_ROOT)}: generated")
 
 
 if __name__ == "__main__":
