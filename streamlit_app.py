@@ -1,4 +1,4 @@
-"""FundScope investor app; reads only saved results."""
+"""AssetPulse investor app; reads only saved results."""
 from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-APP_NAME = "FundScope"
+APP_NAME = "AssetPulse"
 TAGLINE = "Transparent systematic funds, measured out of sample."
 BASE_DIR = Path(__file__).resolve().parent
 COLOURS = {"Equity":"#17365D","Crypto":"#D18B17","Combined":"#167C75",
@@ -419,7 +419,7 @@ def _sentiment(data: dict[str,pd.DataFrame]) -> None:
                "This is an unsuccessful alpha result here, not successful alpha generation.")
 
 def main() -> None:
-    st.set_page_config(page_title=f"{APP_NAME} | Systematic funds",page_icon="FS",layout="wide")
+    st.set_page_config(page_title=APP_NAME,page_icon="FS",layout="wide")
     _header()
     try:
         data = load_all_artifacts()

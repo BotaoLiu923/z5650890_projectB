@@ -1,5 +1,6 @@
-"""Tests for the results-only FundScope app."""
+"""Tests for the results-only AssetPulse app."""
 from __future__ import annotations
+import ast
 import tempfile
 import tomllib
 import unittest
@@ -144,6 +145,24 @@ class HelperTests(unittest.TestCase):
             plt.close(figure)
 
 class BoundaryAndStartupTests(unittest.TestCase):
+    def test_official_name_drives_browser_and_visible_titles(self):
+        self.assertEqual(app.APP_NAME,"AssetPulse")
+        source = (ROOT/"streamlit_app.py").read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        calls = [node for node in ast.walk(tree) if isinstance(node,ast.Call)]
+        page_config = next(node for node in calls
+                           if isinstance(node.func,ast.Attribute)
+                           and node.func.attr == "set_page_config")
+        page_title = next(keyword.value for keyword in page_config.keywords
+                          if keyword.arg == "page_title")
+        visible_title = next(node for node in calls
+                             if isinstance(node.func,ast.Attribute)
+                             and node.func.attr == "title")
+        self.assertIsInstance(page_title,ast.Name)
+        self.assertEqual(page_title.id,"APP_NAME")
+        self.assertIsInstance(visible_title.args[0],ast.Name)
+        self.assertEqual(visible_title.args[0].id,"APP_NAME")
+
     def test_streamlit_theme_config_is_valid(self):
         with (ROOT/".streamlit"/"config.toml").open("rb") as handle:
             config = tomllib.load(handle)
